@@ -1,0 +1,17 @@
+# Generated outputs — do not commit
+models/
+metrics/
+drift_reports/
+monitoring_charts/
+mlruns/
+
+# Python cache
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# VS Code
+.vscode/
+
+# Database
+mlflow.db

@@ -1,0 +1,318 @@
+# .github/workflows/mlops_pipeline.yml
+# ============================================================
+# MLOps CI/CD Pipeline — Fraud Detection Model
+# ============================================================
+# Trigger: push to main branch OR manual dispatch
+#
+# Pipeline stages:
+#   1. lint          – code quality checks (flake8, black)
+#   2. test          – unit tests for data gen, drift detector, model
+#   3. train         – train model on synthetic data
+#   4. evaluate      – check metrics against quality gate
+#   5. drift-check   – run drift detection on held-out data
+#   6. deploy        – save model artifact if all gates pass
+#
+# Quality gates (job fails if not met):
+#   ROC-AUC    >= 0.90
+#   Precision  >= 0.85
+#   Recall     >= 0.75
+#
+# In production: replace synthetic data steps with your
+# data warehouse queries (e.g. BigQuery, Snowflake).
+# Replace "deploy" step with your model serving endpoint
+# (e.g. SageMaker, Vertex AI, FastAPI container push).
+# ============================================================
+
+name: MLOps Pipeline — Train, Evaluate, Deploy
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths:
+      - '**.py'
+      - 'requirements.txt'
+      - '.github/workflows/mlops_pipeline.yml'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:    # allows manual trigger from GitHub UI
+    inputs:
+      force_retrain:
+        description: 'Force model retraining even if drift not detected'
+        required: false
+        default: 'false'
+      drift_severity:
+        description: 'Simulated drift severity (0.0 - 1.0) for testing'
+        required: false
+        default: '0.0'
+
+# Cancel in-progress runs on new push to same branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.11"
+  MODEL_DIR:      "models"
+  METRICS_DIR:    "metrics"
+
+jobs:
+
+  # ──────────────────────────────────────────────────────────
+  # JOB 1: Lint & Code Quality
+  # ──────────────────────────────────────────────────────────
+  lint:
+    name: Code Quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install lint tools
+        run: pip install flake8 black isort
+
+      - name: Check formatting (black)
+        run: black --check --diff .
+        continue-on-error: true    # warn but don't block on formatting
+
+      - name: Check import order (isort)
+        run: isort --check-only .
+        continue-on-error: true
+
+      - name: Lint (flake8)
+        run: |
+          flake8 . \
+            --max-line-length=100 \
+            --ignore=E203,W503,E501 \
+            --exclude=.git,__pycache__,*.egg-info
+
+  # ──────────────────────────────────────────────────────────
+  # JOB 2: Unit Tests
+  # ──────────────────────────────────────────────────────────
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest pytest-cov
+
+      - name: Run unit tests with coverage
+        run: |
+          pytest tests/ \
+            --cov=. \
+            --cov-report=xml \
+            --cov-report=term-missing \
+            -v
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          file: ./coverage.xml
+        continue-on-error: true
+
+  # ──────────────────────────────────────────────────────────
+  # JOB 3: Train Model
+  # ──────────────────────────────────────────────────────────
+  train:
+    name: Train Model
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Create output directories
+        run: mkdir -p ${{ env.MODEL_DIR }} ${{ env.METRICS_DIR }} drift_reports
+
+      - name: Train fraud detection model
+        run: |
+          python - <<'EOF'
+          from data_generator import generate_transactions
+          from model import train_model
+          df = generate_transactions(n_samples=15000, fraud_rate=0.02, seed=42)
+          result = train_model(df, n_estimators=200, use_smote=True,
+                               run_name="ci_run_${{ github.sha[:8] }}")
+          print(f"Training complete. ROC-AUC: {result['metrics']['roc_auc']}")
+          EOF
+
+      - name: Upload model artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trained-model-${{ github.sha }}
+          path: |
+            ${{ env.MODEL_DIR }}/fraud_detector.pkl
+            ${{ env.METRICS_DIR }}/latest_metrics.json
+          retention-days: 30
+
+  # ──────────────────────────────────────────────────────────
+  # JOB 4: Quality Gate — Evaluate Metrics
+  # ──────────────────────────────────────────────────────────
+  evaluate:
+    name: Evaluate Quality Gate
+    runs-on: ubuntu-latest
+    needs: train
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download model artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: trained-model-${{ github.sha }}
+
+      - name: Check metrics quality gate
+        run: |
+          python - <<'EOF'
+          import json, sys
+
+          with open("metrics/latest_metrics.json") as f:
+              m = json.load(f)
+
+          # Quality gates — job fails if any gate not met
+          gates = {
+              "roc_auc":         (m["roc_auc"],         0.90, "ROC-AUC"),
+              "precision_fraud": (m["precision_fraud"],  0.85, "Precision"),
+              "recall_fraud":    (m["recall_fraud"],     0.75, "Recall"),
+          }
+
+          passed = True
+          for key, (value, threshold, name) in gates.items():
+              status = "✅ PASS" if value >= threshold else "❌ FAIL"
+              print(f"  {name:<15}: {value:.4f} (threshold: {threshold}) {status}")
+              if value < threshold:
+                  passed = False
+
+          if not passed:
+              print("\n❌ Quality gate FAILED — model not deployed")
+              sys.exit(1)
+          else:
+              print("\n✅ All quality gates PASSED — proceeding to deploy")
+          EOF
+
+      - name: Comment metrics on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const metrics = JSON.parse(fs.readFileSync('metrics/latest_metrics.json'));
+            const body = `## 📊 Model Metrics\n\n| Metric | Value |\n|--------|-------|\n| ROC-AUC | ${metrics.roc_auc} |\n| Precision (Fraud) | ${metrics.precision_fraud} |\n| Recall (Fraud) | ${metrics.recall_fraud} |\n| F1-Score (Fraud) | ${metrics.f1_fraud} |`;
+            github.rest.issues.createComment({ issue_number: context.issue.number, owner: context.repo.owner, repo: context.repo.repo, body });
+
+  # ──────────────────────────────────────────────────────────
+  # JOB 5: Drift Detection
+  # ──────────────────────────────────────────────────────────
+  drift-check:
+    name: Drift Detection
+    runs-on: ubuntu-latest
+    needs: evaluate
+    outputs:
+      retrain_needed: ${{ steps.drift.outputs.retrain_needed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run drift detection
+        id: drift
+        run: |
+          python - <<'EOF'
+          import json
+          from data_generator import generate_transactions
+          from drift_detector import detect_drift
+
+          severity = float("${{ github.event.inputs.drift_severity || '0.0' }}")
+          ref_df   = generate_transactions(n_samples=10000, seed=42)
+          prod_df  = generate_transactions(n_samples=5000, drift_mode=(severity>0),
+                                           drift_severity=severity, seed=99)
+
+          report = detect_drift(ref_df, prod_df, save_report=True)
+
+          retrain = str(report["retrain_recommended"]).lower()
+          print(f"Retrain needed: {retrain}")
+
+          # Write output for next job
+          import os
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"retrain_needed={retrain}\n")
+
+          with open("drift_reports/latest_drift.json", "w") as f:
+              json.dump(report, f, indent=2)
+          EOF
+
+      - name: Upload drift report
+        uses: actions/upload-artifact@v4
+        with:
+          name: drift-report-${{ github.sha }}
+          path: drift_reports/
+
+  # ──────────────────────────────────────────────────────────
+  # JOB 6: Deploy Model
+  # ──────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy Model
+    runs-on: ubuntu-latest
+    needs: [ evaluate, drift-check ]
+    if: |
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download model artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: trained-model-${{ github.sha }}
+
+      - name: Deploy model
+        run: |
+          echo "🚀 Deploying model artifact to model registry..."
+          echo "   In production: push to S3/GCS, update SageMaker endpoint,"
+          echo "   or rebuild the inference container image."
+          echo "   Model SHA: ${{ github.sha }}"
+          echo "   Retrain was needed: ${{ needs.drift-check.outputs.retrain_needed }}"
+          echo "✅ Deployment complete (simulated)"
+
+      - name: Create deployment summary
+        run: |
+          echo "## 🚀 Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- **Commit**: \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Branch**: \`${{ github.ref_name }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Drift detected**: ${{ needs.drift-check.outputs.retrain_needed }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Deployed at**: $(date -u)" >> $GITHUB_STEP_SUMMARY
